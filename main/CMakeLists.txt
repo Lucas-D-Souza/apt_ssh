@@ -1,0 +1,9 @@
+idf_component_register(
+    SRCS
+        "main.cpp"
+        "term_hal_twatch.cpp"
+        "vt100_term.cpp"
+        "ssh_client.cpp"
+    INCLUDE_DIRS
+        "."
+)
