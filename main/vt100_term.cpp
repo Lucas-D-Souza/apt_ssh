@@ -695,13 +695,12 @@ void Vt100Terminal::renderToCanvas(lv_obj_t *canvas,
     };
     std::vector<SpecialDraw> specials;
 
-    int first_dirty = -1, last_dirty = -1;
+    int first_dirty = -1;
 
     for (int r = 0; r < _rows; r++) {
         if (!_dirty[r]) continue;
         _dirty[r] = false;
         if (first_dirty < 0) first_dirty = r;
-        last_dirty = r;
 
         int y0 = r * char_h;
         if (y0 + char_h > canvas_h) break;
@@ -774,9 +773,13 @@ void Vt100Terminal::renderToCanvas(lv_obj_t *canvas,
             lv_draw_rect(&layer, &rect_dsc, &area);
 
             if (has_text) {
+                lv_area_t txt_area = area;
+                if (char_h > font->line_height) {
+                    txt_area.y1 += (char_h - font->line_height) / 2;
+                }
                 lbl_dsc.color = rgb565ToLvColor(fg);
                 lbl_dsc.text = run_txt;
-                lv_draw_label(&layer, &lbl_dsc, &area);
+                lv_draw_label(&layer, &lbl_dsc, &txt_area);
             }
         }
     }
