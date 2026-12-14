@@ -17,6 +17,7 @@
 #include "ssh_client.hpp"
 #include "term_hal.hpp"
 #include "vt100_term.hpp"
+#include "apt_splash.hpp"
 
 namespace {
 
@@ -1175,9 +1176,29 @@ extern "C" void app_main(void)
         term_hal::reboot_to_factory();
     }
 
+    apt_splash::SplashScreen splash;
+    if (term_hal::display_lock(500)) {
+        splash.show({
+            .app_id          = "ssh",
+            .title           = "SSH Client",
+            .subtitle        = "Terminal VT100",
+            .fallback_symbol = LV_SYMBOL_CALL,
+            .accent_hex      = 0x38BDF8,
+            .min_duration_ms = 1300,
+        });
+        term_hal::display_unlock();
+    }
+
+    // Carrega hosts e ja dispara a conexao Wi-Fi enquanto a splash esta na tela
     load_hosts_and_macros();
-    open_hosts_screen();
     bool wifi_started = term_hal::wifi_start_saved();
+
+    splash.waitRemaining();
+    open_hosts_screen();
+    if (term_hal::display_lock(300)) {
+        splash.cleanup();
+        term_hal::display_unlock();
+    }
     bool last_wifi = !term_hal::wifi_is_connected();
 
     while (true) {
