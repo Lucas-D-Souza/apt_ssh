@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -26,5 +27,14 @@ bool        wifi_start_saved(void);
 bool        wifi_is_connected(void);
 std::string wifi_get_ip(void);
 std::string wifi_get_ssid(void);
+
+// Teclado externo ESP-NOW (compartilha o Wi-Fi STA ja ativo)
+bool   ext_kb_is_enabled(void);
+bool   ext_kb_set_enabled(bool enable);
+void   ext_kb_start_pairing(uint32_t timeout_ms = 15000);
+bool   ext_kb_is_pairing(void);
+bool   ext_kb_is_connected(void);
+size_t ext_kb_pop_keys(uint8_t *out, size_t max_len);
+void   ext_kb_set_status(const char *app_tag, bool in_menu);
 
 } // namespace term_hal

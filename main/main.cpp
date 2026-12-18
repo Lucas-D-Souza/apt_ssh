@@ -14,10 +14,10 @@
 #include "freertos/task.h"
 #include "lvgl.h"
 
+#include "apt_splash.hpp"
 #include "ssh_client.hpp"
 #include "term_hal.hpp"
 #include "vt100_term.hpp"
-#include "apt_splash.hpp"
 
 namespace {
 
@@ -25,23 +25,42 @@ constexpr const char *kTag       = "AptSSH";
 constexpr const char *kSshDir    = "/sdcard/ssh";
 constexpr const char *kHostsFile = "/sdcard/ssh/hosts.json";
 
-// Geometria ajustada aos cantos arredondados da tela 410x502
+// Geometria Retrato ajustada aos cantos arredondados da tela 410x502
 constexpr int kTopBarX        = 66;
 constexpr int kTopBarY        = 12;
 constexpr int kTopBarW        = 278;
 constexpr int kTopBarH        = 26;
 
 constexpr int kCanvasX        = 21;  // Centralizado (410 - 368) / 2
-constexpr int kCanvasY        = 44;  // 6 px mais baixo para tirar a linha 0 da curva
+constexpr int kCanvasY        = 44;  // Tira a linha 0 da curva superior
 constexpr int kCanvasW        = 368; // 46 colunas * 8 px
-constexpr int kCanvasH_WithKb = 230; // +10 px (+1 linha no terminal: 23 em 8x8@10px / 14 em 8x16)
+constexpr int kCanvasH_WithKb = 230; // 23 linhas (8x8@10px) ou 14 linhas (8x16)
 constexpr int kCanvasH_Full   = 416; // 41 linhas (8x8@10px) ou 26 linhas (8x16)
 
-constexpr int kSpBarY         = kCanvasY + kCanvasH_WithKb + 4; // 278 (desceu 10 px)
+constexpr int kSpBarY         = kCanvasY + kCanvasH_WithKb + 4; // 278
 constexpr int kSpBarH         = 24;
-constexpr int kKbY            = kSpBarY + kSpBarH + 4;          // 306 (desceu 10 px)
-constexpr int kKbW            = 384;                            // +40 px (+20 px de cada lado)
-constexpr int kKbH            = 176;                            // Termina em y=482 (20 px da borda inferior)
+constexpr int kKbY            = kSpBarY + kSpBarH + 4;          // 306
+constexpr int kKbW            = 384;
+constexpr int kKbH            = 176;                            // Termina em y=482
+
+// Geometria Paisagem (90° anti-horario, mesma pegada dos emuladores)
+// Barra superior na borda reta (px=10..38, py=76..426 -> 76 px longe das curvas)
+// Canvas 432x336 (54 colunas x 33 linhas em 8x8 / 21 linhas em 8x16)
+// Posicionado em (px=44..380, py=36..468) -> margens 44/30 px e 36/34 px nas curvas
+constexpr int kLandBarX       = 10;
+constexpr int kLandBarY       = 76;
+constexpr int kLandBarW       = 28;
+constexpr int kLandBarH       = 350;
+
+constexpr int kLandCanvasX    = 44;  // Par (CO5300)
+constexpr int kLandCanvasY    = 36;  // Par (CO5300)
+constexpr int kLandCanvasW    = 432; // 54 colunas * 8 px (ao longo de py fisico)
+constexpr int kLandCanvasH    = 336; // 33 linhas@10px ou 21 linhas@16px (ao longo de px fisico)
+
+constexpr size_t kWorkBufPixels = static_cast<size_t>(
+    (kCanvasW * kCanvasH_Full > kLandCanvasW * kLandCanvasH)
+        ? (kCanvasW * kCanvasH_Full)
+        : (kLandCanvasW * kLandCanvasH));
 
 constexpr lv_style_selector_t lv_sel(uint32_t part, uint32_t state)
 {
@@ -60,12 +79,14 @@ std::vector<MacroItem>     s_macros;
 
 SshClient      s_ssh;
 Vt100Terminal *s_term       = nullptr;
-uint16_t      *s_canvas_buf = nullptr;
+uint16_t      *s_canvas_buf = nullptr; // Buffer de trabalho / retrato (PSRAM)
+uint16_t      *s_rot_buf    = nullptr; // Buffer rotacionado 336x432 para paisagem (PSRAM)
 std::mutex     s_term_mtx;
 
 bool          s_large_font  = false; // false = UNSCII 8x8 (celula 8x10), true = UNSCII 8x16
 bool          s_kb_visible  = true;
 bool          s_ctrl_sticky = false;
+bool          s_landscape   = false;
 
 UiAction      s_ui_action   = UiAction::NONE;
 int           s_editor_idx  = -1; // -1 = novo host; >=0 = editar existente
@@ -73,35 +94,43 @@ int           s_delete_idx  = -1;
 SshHostConfig s_pending_cfg;
 
 // Telas e widgets LVGL
-lv_obj_t   *s_active_scr  = nullptr;
+lv_obj_t   *s_active_scr     = nullptr;
 
 // Tela de Hosts
-lv_obj_t   *s_scr_hosts   = nullptr;
-lv_obj_t   *s_lbl_wifi    = nullptr;
-lv_obj_t   *s_del_ov      = nullptr;
-lv_obj_t   *s_del_lbl     = nullptr;
+lv_obj_t   *s_scr_hosts      = nullptr;
+lv_obj_t   *s_lbl_wifi       = nullptr;
+lv_obj_t   *s_lbl_hosts_ctrl = nullptr;
+lv_obj_t   *s_lbl_hosts_pair = nullptr;
+lv_obj_t   *s_del_ov         = nullptr;
+lv_obj_t   *s_del_lbl        = nullptr;
 
 // Tela Editor de Host
-lv_obj_t   *s_scr_editor  = nullptr;
-lv_obj_t   *s_ed_kb       = nullptr;
-lv_obj_t   *s_ed_err      = nullptr;
-lv_obj_t   *s_ta_name     = nullptr;
-lv_obj_t   *s_ta_host     = nullptr;
-lv_obj_t   *s_ta_port     = nullptr;
-lv_obj_t   *s_ta_user     = nullptr;
-lv_obj_t   *s_ta_pass     = nullptr;
-lv_obj_t   *s_ta_key      = nullptr;
+lv_obj_t   *s_scr_editor     = nullptr;
+lv_obj_t   *s_ed_kb          = nullptr;
+lv_obj_t   *s_ed_err         = nullptr;
+lv_obj_t   *s_ed_focus_ta    = nullptr;
+lv_obj_t   *s_ta_name        = nullptr;
+lv_obj_t   *s_ta_host        = nullptr;
+lv_obj_t   *s_ta_port        = nullptr;
+lv_obj_t   *s_ta_user        = nullptr;
+lv_obj_t   *s_ta_pass        = nullptr;
+lv_obj_t   *s_ta_key         = nullptr;
 
 // Tela Terminal
-lv_obj_t   *s_scr_term    = nullptr;
-lv_obj_t   *s_canvas      = nullptr;
-lv_obj_t   *s_kb          = nullptr;
-lv_obj_t   *s_sp_bar      = nullptr;
-lv_obj_t   *s_btn_ctrl    = nullptr;
-lv_obj_t   *s_btn_font    = nullptr;
-lv_obj_t   *s_lbl_title   = nullptr;
-lv_obj_t   *s_macro_ov    = nullptr;
-lv_timer_t *s_ui_timer    = nullptr;
+lv_obj_t   *s_scr_term       = nullptr;
+lv_obj_t   *s_top_bar        = nullptr;
+lv_obj_t   *s_land_bar       = nullptr;
+lv_obj_t   *s_canvas         = nullptr;
+lv_obj_t   *s_work_canvas    = nullptr;
+lv_obj_t   *s_kb             = nullptr;
+lv_obj_t   *s_sp_bar         = nullptr;
+lv_obj_t   *s_btn_ctrl       = nullptr;
+lv_obj_t   *s_btn_font       = nullptr;
+lv_obj_t   *s_btn_land_font  = nullptr;
+lv_obj_t   *s_lbl_title      = nullptr;
+lv_obj_t   *s_lbl_land_title = nullptr;
+lv_obj_t   *s_macro_ov       = nullptr;
+lv_timer_t *s_ui_timer       = nullptr;
 
 void ensure_dir(const char *path)
 {
@@ -264,6 +293,35 @@ void load_hosts_and_macros(void)
     ensure_default_macros();
 }
 
+void rotate_canvas_ccw90(const uint16_t *src, uint16_t *dst, int src_w, int src_h)
+{
+    // Rotacao 90° anti-horaria em blocos 16x16 (leitura e escrita sequenciais na PSRAM)
+    // src: src_w x src_h (paisagem) -> dst: src_h x src_w (retrato fisico)
+    // px = ly, py = (src_w - 1) - lx (identico aos emuladores)
+    constexpr int kTile = 16;
+    uint16_t tile[kTile][kTile];
+
+    for (int by = 0; by < src_h; by += kTile) {
+        int th = (by + kTile <= src_h) ? kTile : (src_h - by);
+        for (int bx = 0; bx < src_w; bx += kTile) {
+            int tw = (bx + kTile <= src_w) ? kTile : (src_w - bx);
+
+            for (int y = 0; y < th; y++) {
+                const uint16_t *srow = src + (by + y) * src_w + bx;
+                memcpy(tile[y], srow, static_cast<size_t>(tw) * sizeof(uint16_t));
+            }
+
+            for (int x = 0; x < tw; x++) {
+                int py = (src_w - 1) - (bx + x);
+                uint16_t *drow = dst + py * src_h + by;
+                for (int y = 0; y < th; y++) {
+                    drow[y] = tile[y][x];
+                }
+            }
+        }
+    }
+}
+
 void apply_dark_keyboard_style(lv_obj_t *kb)
 {
     if (!kb) return;
@@ -274,7 +332,6 @@ void apply_dark_keyboard_style(lv_obj_t *kb)
     lv_obj_set_style_pad_row(kb, 4, LV_PART_MAIN);
     lv_obj_set_style_pad_column(kb, 3, LV_PART_MAIN);
 
-    // Teclas comuns (tema escuro AMOLED)
     lv_obj_set_style_bg_color(kb, lv_color_hex(0x1E293B), LV_PART_ITEMS);
     lv_obj_set_style_bg_opa(kb, LV_OPA_COVER, LV_PART_ITEMS);
     lv_obj_set_style_text_color(kb, lv_color_hex(0xF8FAFC), LV_PART_ITEMS);
@@ -283,13 +340,11 @@ void apply_dark_keyboard_style(lv_obj_t *kb)
     lv_obj_set_style_radius(kb, 6, LV_PART_ITEMS);
     lv_obj_set_style_shadow_width(kb, 0, LV_PART_ITEMS);
 
-    // Teclas de controle (ABC, 1#, Backspace, Enter, setas)
     auto sel_chk = lv_sel(LV_PART_ITEMS, LV_STATE_CHECKED);
     lv_obj_set_style_bg_color(kb, lv_color_hex(0x0F172A), sel_chk);
     lv_obj_set_style_text_color(kb, lv_color_hex(0x38BDF8), sel_chk);
     lv_obj_set_style_border_color(kb, lv_color_hex(0x1E293B), sel_chk);
 
-    // Tecla pressionada
     auto sel_prs = lv_sel(LV_PART_ITEMS, LV_STATE_PRESSED);
     lv_obj_set_style_bg_color(kb, lv_color_hex(0x0284C7), sel_prs);
     lv_obj_set_style_text_color(kb, lv_color_white(), sel_prs);
@@ -304,57 +359,185 @@ void switch_screen_locked(lv_obj_t *next_scr)
         if (old == s_scr_hosts) {
             s_scr_hosts = nullptr;
             s_lbl_wifi = nullptr;
+            s_lbl_hosts_ctrl = nullptr;
+            s_lbl_hosts_pair = nullptr;
             s_del_ov = nullptr;
             s_del_lbl = nullptr;
         } else if (old == s_scr_editor) {
             s_scr_editor = nullptr;
             s_ed_kb = nullptr;
             s_ed_err = nullptr;
+            s_ed_focus_ta = nullptr;
             s_ta_name = s_ta_host = s_ta_port = s_ta_user = s_ta_pass = s_ta_key = nullptr;
         } else if (old == s_scr_term) {
             s_scr_term = nullptr;
+            s_top_bar = nullptr;
+            s_land_bar = nullptr;
             s_canvas = nullptr;
+            s_work_canvas = nullptr;
             s_kb = nullptr;
             s_sp_bar = nullptr;
             s_btn_ctrl = nullptr;
             s_btn_font = nullptr;
+            s_btn_land_font = nullptr;
             s_lbl_title = nullptr;
+            s_lbl_land_title = nullptr;
             s_macro_ov = nullptr;
         }
         lv_obj_delete(old);
     }
 }
 
-int cur_char_h(void)  { return s_large_font ? 16 : 10; } // 10 px da folga vertical de 2 px na UNSCII 8x8
-int cur_canvas_h(void) { return s_kb_visible ? kCanvasH_WithKb : kCanvasH_Full; }
+void update_hosts_ctrl_labels(void)
+{
+    bool en   = term_hal::ext_kb_is_enabled();
+    bool conn = term_hal::ext_kb_is_connected();
+    bool pair = term_hal::ext_kb_is_pairing();
+
+    if (s_lbl_hosts_ctrl) {
+        if (conn)      lv_label_set_text(s_lbl_hosts_ctrl, "Teclado: OK");
+        else if (en)   lv_label_set_text(s_lbl_hosts_ctrl, "Teclado: ON");
+        else           lv_label_set_text(s_lbl_hosts_ctrl, "Teclado: OFF");
+    }
+    if (s_lbl_hosts_pair) {
+        lv_label_set_text(s_lbl_hosts_pair, pair ? "Pareando..." : "Parear");
+    }
+}
+
+void update_font_button_labels(void)
+{
+    const char *txt = s_large_font ? "8x16" : "8x8";
+    if (s_btn_font)      lv_label_set_text(lv_obj_get_child(s_btn_font, 0), txt);
+    if (s_btn_land_font) lv_label_set_text(lv_obj_get_child(s_btn_land_font, 0), txt);
+}
+
+int cur_char_h(void)  { return s_large_font ? 16 : 10; }
+int cur_canvas_w(void) { return s_landscape ? kLandCanvasW : kCanvasW; }
+int cur_canvas_h(void) { return s_landscape ? kLandCanvasH : (s_kb_visible ? kCanvasH_WithKb : kCanvasH_Full); }
 const lv_font_t *cur_font(void) { return s_large_font ? &lv_font_unscii_16 : &lv_font_unscii_8; }
+
+void rebuild_macro_overlay(void)
+{
+    if (!s_scr_term) return;
+
+    if (s_macro_ov) {
+        lv_obj_delete(s_macro_ov);
+        s_macro_ov = nullptr;
+    }
+
+    s_macro_ov = lv_obj_create(s_scr_term);
+    lv_obj_set_style_bg_color(s_macro_ov, lv_color_hex(0x0F172A), 0);
+    lv_obj_set_style_border_color(s_macro_ov, lv_color_hex(0x38BDF8), 0);
+    lv_obj_set_style_border_width(s_macro_ov, 2, 0);
+    lv_obj_set_style_radius(s_macro_ov, 14, 0);
+    lv_obj_set_style_pad_all(s_macro_ov, 10, 0);
+    lv_obj_add_flag(s_macro_ov, LV_OBJ_FLAG_HIDDEN);
+
+    if (s_landscape) {
+        // Paisagem (90° anti-horario): empilha ao longo de px (topo -> base)
+        lv_obj_set_size(s_macro_ov, 252, 290);
+        lv_obj_align(s_macro_ov, LV_ALIGN_CENTER, 12, 0);
+        lv_obj_set_style_pad_column(s_macro_ov, 6, 0);
+        lv_obj_set_flex_flow(s_macro_ov, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(s_macro_ov, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    } else {
+        lv_obj_set_size(s_macro_ov, 300, 250);
+        lv_obj_center(s_macro_ov);
+        lv_obj_set_style_pad_row(s_macro_ov, 6, 0);
+        lv_obj_set_flex_flow(s_macro_ov, LV_FLEX_FLOW_COLUMN);
+    }
+
+    for (size_t i = 0; i < s_macros.size(); i++) {
+        lv_obj_t *mb = lv_button_create(s_macro_ov);
+        lv_obj_set_style_radius(mb, 8, 0);
+        lv_obj_set_style_bg_color(mb, lv_color_hex(0x1E293B), 0);
+        lv_obj_set_style_shadow_width(mb, 0, 0);
+        lv_obj_set_user_data(mb, reinterpret_cast<void *>(i));
+        lv_obj_add_event_cb(mb, [](lv_event_t *e) {
+            auto idx = reinterpret_cast<size_t>(
+                lv_obj_get_user_data(static_cast<lv_obj_t *>(lv_event_get_target(e))));
+            if (idx < s_macros.size()) {
+                s_ssh.sendBytes(s_macros[idx].cmd.c_str(), s_macros[idx].cmd.size());
+            }
+            if (s_macro_ov) lv_obj_add_flag(s_macro_ov, LV_OBJ_FLAG_HIDDEN);
+        }, LV_EVENT_CLICKED, nullptr);
+
+        lv_obj_t *ml = lv_label_create(mb);
+        lv_label_set_text(ml, s_macros[i].label.c_str());
+        lv_obj_set_style_text_font(ml, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(ml, lv_color_white(), 0);
+
+        if (s_landscape) {
+            lv_obj_set_size(mb, 38, 266);
+            lv_obj_set_style_min_width(mb, 38, 0);
+            lv_obj_add_flag(mb, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+            lv_obj_set_style_transform_pivot_x(ml, lv_pct(50), 0);
+            lv_obj_set_style_transform_pivot_y(ml, lv_pct(50), 0);
+            lv_obj_set_style_transform_rotation(ml, 2700, 0);
+        } else {
+            lv_obj_set_size(mb, lv_pct(100), 38);
+        }
+        lv_obj_center(ml);
+    }
+}
 
 void apply_terminal_geometry(void)
 {
-    int ch = cur_char_h();
-    int canvas_h = cur_canvas_h();
-    int cols = kCanvasW / 8; // 46 colunas
-    int rows = canvas_h / ch;
+    int ch   = cur_char_h();
+    int cw   = cur_canvas_w();
+    int ch_p = cur_canvas_h();
+    int cols = cw / 8;   // 46 retrato | 54 paisagem
+    int rows = ch_p / ch;
 
     {
         std::lock_guard<std::mutex> lk(s_term_mtx);
-        if (s_term) s_term->resize(cols, rows);
+        if (s_term) {
+            s_term->resize(cols, rows);
+            s_term->markAllDirty();
+        }
     }
 
-    if (s_canvas && s_canvas_buf) {
-        memset(s_canvas_buf, 0, static_cast<size_t>(kCanvasW * kCanvasH_Full) * sizeof(uint16_t));
-        lv_canvas_set_buffer(s_canvas, s_canvas_buf, kCanvasW, canvas_h, LV_COLOR_FORMAT_RGB565);
-        lv_obj_set_size(s_canvas, kCanvasW, canvas_h);
+    if (s_canvas_buf) {
+        memset(s_canvas_buf, 0, kWorkBufPixels * sizeof(uint16_t));
     }
-    if (s_kb) {
-        if (s_kb_visible) lv_obj_remove_flag(s_kb, LV_OBJ_FLAG_HIDDEN);
-        else              lv_obj_add_flag(s_kb, LV_OBJ_FLAG_HIDDEN);
-    }
-    if (s_sp_bar) {
-        if (s_kb_visible) lv_obj_remove_flag(s_sp_bar, LV_OBJ_FLAG_HIDDEN);
-        else              lv_obj_add_flag(s_sp_bar, LV_OBJ_FLAG_HIDDEN);
+    if (s_rot_buf) {
+        memset(s_rot_buf, 0, static_cast<size_t>(kLandCanvasW * kLandCanvasH) * sizeof(uint16_t));
     }
 
+    if (s_landscape && s_rot_buf && s_work_canvas) {
+        lv_canvas_set_buffer(s_work_canvas, s_canvas_buf, kLandCanvasW, kLandCanvasH, LV_COLOR_FORMAT_RGB565);
+        lv_obj_set_size(s_work_canvas, kLandCanvasW, kLandCanvasH);
+
+        if (s_canvas) {
+            lv_canvas_set_buffer(s_canvas, s_rot_buf, kLandCanvasH, kLandCanvasW, LV_COLOR_FORMAT_RGB565);
+            lv_obj_set_pos(s_canvas, kLandCanvasX, kLandCanvasY);
+            lv_obj_set_size(s_canvas, kLandCanvasH, kLandCanvasW);
+        }
+        if (s_top_bar)  lv_obj_add_flag(s_top_bar, LV_OBJ_FLAG_HIDDEN);
+        if (s_land_bar) lv_obj_remove_flag(s_land_bar, LV_OBJ_FLAG_HIDDEN);
+        if (s_kb)       lv_obj_add_flag(s_kb, LV_OBJ_FLAG_HIDDEN);
+        if (s_sp_bar)   lv_obj_add_flag(s_sp_bar, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        if (s_canvas && s_canvas_buf) {
+            lv_canvas_set_buffer(s_canvas, s_canvas_buf, kCanvasW, ch_p, LV_COLOR_FORMAT_RGB565);
+            lv_obj_set_pos(s_canvas, kCanvasX, kCanvasY);
+            lv_obj_set_size(s_canvas, kCanvasW, ch_p);
+        }
+        if (s_top_bar)  lv_obj_remove_flag(s_top_bar, LV_OBJ_FLAG_HIDDEN);
+        if (s_land_bar) lv_obj_add_flag(s_land_bar, LV_OBJ_FLAG_HIDDEN);
+        if (s_kb) {
+            if (s_kb_visible) lv_obj_remove_flag(s_kb, LV_OBJ_FLAG_HIDDEN);
+            else              lv_obj_add_flag(s_kb, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (s_sp_bar) {
+            if (s_kb_visible) lv_obj_remove_flag(s_sp_bar, LV_OBJ_FLAG_HIDDEN);
+            else              lv_obj_add_flag(s_sp_bar, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    rebuild_macro_overlay();
+    update_font_button_labels();
+    if (s_scr_term) lv_obj_invalidate(s_scr_term);
     s_ssh.requestPtyResize(cols, rows);
 }
 
@@ -388,9 +571,42 @@ void open_hosts_screen(void)
     lv_label_set_text(s_lbl_wifi, "Verificando Wi-Fi...");
     lv_obj_align(s_lbl_wifi, LV_ALIGN_TOP_MID, 0, 38);
 
+    // Barra compacta de teclado externo ESP-NOW
+    lv_obj_t *b_ctrl = lv_button_create(scr);
+    lv_obj_set_pos(b_ctrl, 24, 62);
+    lv_obj_set_size(b_ctrl, 186, 34);
+    lv_obj_set_style_radius(b_ctrl, 10, 0);
+    lv_obj_set_style_bg_color(b_ctrl, lv_color_hex(0x1E293B), 0);
+    lv_obj_set_style_shadow_width(b_ctrl, 0, 0);
+    lv_obj_add_event_cb(b_ctrl, [](lv_event_t *) {
+        term_hal::haptic_click();
+        term_hal::ext_kb_set_enabled(!term_hal::ext_kb_is_enabled());
+        update_hosts_ctrl_labels();
+    }, LV_EVENT_CLICKED, nullptr);
+    s_lbl_hosts_ctrl = lv_label_create(b_ctrl);
+    lv_obj_set_style_text_font(s_lbl_hosts_ctrl, &lv_font_montserrat_14, 0);
+    lv_obj_center(s_lbl_hosts_ctrl);
+
+    lv_obj_t *b_pair = lv_button_create(scr);
+    lv_obj_set_pos(b_pair, 220, 62);
+    lv_obj_set_size(b_pair, 166, 34);
+    lv_obj_set_style_radius(b_pair, 10, 0);
+    lv_obj_set_style_bg_color(b_pair, lv_color_hex(0x0284C7), 0);
+    lv_obj_set_style_shadow_width(b_pair, 0, 0);
+    lv_obj_add_event_cb(b_pair, [](lv_event_t *) {
+        term_hal::haptic_click();
+        term_hal::ext_kb_start_pairing(15000);
+        update_hosts_ctrl_labels();
+    }, LV_EVENT_CLICKED, nullptr);
+    s_lbl_hosts_pair = lv_label_create(b_pair);
+    lv_obj_set_style_text_font(s_lbl_hosts_pair, &lv_font_montserrat_14, 0);
+    lv_obj_center(s_lbl_hosts_pair);
+
+    update_hosts_ctrl_labels();
+
     lv_obj_t *list = lv_obj_create(scr);
-    lv_obj_set_size(list, 376, 336);
-    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 62);
+    lv_obj_set_size(list, 376, 296);
+    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 102);
     lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(list, 0, 0);
     lv_obj_set_style_pad_all(list, 4, 0);
@@ -422,7 +638,6 @@ void open_hosts_screen(void)
             lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
             lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
 
-            // Area principal tocavel -> conecta no servidor
             lv_obj_t *btn_conn = lv_button_create(row);
             lv_obj_set_height(btn_conn, 52);
             lv_obj_set_flex_grow(btn_conn, 1);
@@ -464,7 +679,6 @@ void open_hosts_screen(void)
             lv_obj_set_width(l2, 240);
             lv_obj_align(l2, LV_ALIGN_BOTTOM_LEFT, 4, -2);
 
-            // Botao Editar
             lv_obj_t *btn_ed = lv_button_create(row);
             lv_obj_set_size(btn_ed, 40, 44);
             lv_obj_set_style_radius(btn_ed, 8, 0);
@@ -484,7 +698,6 @@ void open_hosts_screen(void)
             lv_obj_set_style_text_color(le, lv_color_hex(0x38BDF8), 0);
             lv_obj_center(le);
 
-            // Botao Excluir
             lv_obj_t *btn_del = lv_button_create(row);
             lv_obj_set_size(btn_del, 40, 44);
             lv_obj_set_style_radius(btn_del, 8, 0);
@@ -508,7 +721,7 @@ void open_hosts_screen(void)
         }
     }
 
-    // Rodape seguro acima das curvas inferiores (y = 408..452)
+    // Rodape seguro acima das curvas inferiores (y = 410..454)
     lv_obj_t *foot = lv_obj_create(scr);
     lv_obj_set_size(foot, 330, 44);
     lv_obj_align(foot, LV_ALIGN_BOTTOM_MID, 0, -48);
@@ -661,7 +874,6 @@ void open_editor_screen(int edit_idx)
     lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
-    // Cabecalho centralizado dentro da area reta superior
     lv_obj_t *top = lv_obj_create(scr);
     lv_obj_set_pos(top, kTopBarX, kTopBarY);
     lv_obj_set_size(top, kTopBarW, kTopBarH);
@@ -689,7 +901,6 @@ void open_editor_screen(int edit_idx)
     lv_label_set_text(lx, LV_SYMBOL_CLOSE);
     lv_obj_center(lx);
 
-    // Formulario rolavel (y = 38..264)
     lv_obj_t *form = lv_obj_create(scr);
     lv_obj_set_pos(form, 18, 38);
     lv_obj_set_size(form, 374, 224);
@@ -746,6 +957,7 @@ void open_editor_screen(int edit_idx)
         lv_obj_add_event_cb(ta, [](lv_event_t *e) {
             lv_obj_t *target = static_cast<lv_obj_t *>(lv_event_get_target(e));
             bool is_num = (reinterpret_cast<uintptr_t>(lv_obj_get_user_data(target)) != 0);
+            s_ed_focus_ta = target;
             if (s_ed_kb) {
                 lv_keyboard_set_textarea(s_ed_kb, target);
                 lv_keyboard_set_mode(s_ed_kb, is_num ? LV_KEYBOARD_MODE_NUMBER
@@ -767,7 +979,6 @@ void open_editor_screen(int edit_idx)
     s_ta_pass = make_field("Senha",   "senha SSH",              init_cfg.password.c_str(), false);
     s_ta_key  = make_field("Chave",   "/sdcard/ssh/id_ed25519", init_cfg.key_path.c_str(), false);
 
-    // Barra de acoes (y = 266..296): Abrir (avulso) | Salvar | Salvar+Ir
     lv_obj_t *act = lv_obj_create(scr);
     lv_obj_set_pos(act, 14, 266);
     lv_obj_set_size(act, 382, 30);
@@ -790,14 +1001,6 @@ void open_editor_screen(int edit_idx)
         lv_label_set_text(l, txt);
         lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
         lv_obj_center(l);
-    };
-
-    auto show_form_err = [](const std::string &msg) {
-        if (s_ed_err) {
-            lv_label_set_text(s_ed_err, msg.c_str());
-            lv_obj_remove_flag(s_ed_err, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_scroll_to_view(s_ed_err, LV_ANIM_OFF);
-        }
     };
 
     add_act_btn("Conectar", 0x0284C7, [](lv_event_t *) {
@@ -857,9 +1060,8 @@ void open_editor_screen(int edit_idx)
         s_pending_cfg = cfg;
         s_ui_action = UiAction::OPEN_TERM;
     });
-    (void)show_form_err;
 
-    // Teclado escuro AMOLED elevado das curvas inferiores
+    s_ed_focus_ta = s_ta_host;
     s_ed_kb = lv_keyboard_create(scr);
     lv_obj_set_size(s_ed_kb, kKbW, kKbH);
     lv_obj_align(s_ed_kb, LV_ALIGN_TOP_MID, 0, kKbY);
@@ -873,7 +1075,7 @@ void open_editor_screen(int edit_idx)
 }
 
 // ============================================================
-// TELA 3: TERMINAL INTERATIVO VT100 + TECLADO ESCURO + MACROS
+// TELA 3: TERMINAL INTERATIVO VT100 (RETRATO + PAISAGEM AUTOMATICO)
 // ============================================================
 void build_terminal_screen(const std::string &host_title)
 {
@@ -883,21 +1085,21 @@ void build_terminal_screen(const std::string &host_title)
     lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
-    // Barra superior centralizada dentro da area reta (sem corte nas curvas!)
-    lv_obj_t *top = lv_obj_create(scr);
-    lv_obj_set_pos(top, kTopBarX, kTopBarY);
-    lv_obj_set_size(top, kTopBarW, kTopBarH);
-    lv_obj_set_style_bg_color(top, lv_color_hex(0x0F172A), 0);
-    lv_obj_set_style_radius(top, 8, 0);
-    lv_obj_set_style_border_width(top, 0, 0);
-    lv_obj_set_style_pad_hor(top, 4, 0);
-    lv_obj_set_style_pad_ver(top, 1, 0);
-    lv_obj_set_style_pad_column(top, 4, 0);
-    lv_obj_set_flex_flow(top, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(top, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_remove_flag(top, LV_OBJ_FLAG_SCROLLABLE);
+    // 1. Barra superior Retrato (centralizada dentro da area reta)
+    s_top_bar = lv_obj_create(scr);
+    lv_obj_set_pos(s_top_bar, kTopBarX, kTopBarY);
+    lv_obj_set_size(s_top_bar, kTopBarW, kTopBarH);
+    lv_obj_set_style_bg_color(s_top_bar, lv_color_hex(0x0F172A), 0);
+    lv_obj_set_style_radius(s_top_bar, 8, 0);
+    lv_obj_set_style_border_width(s_top_bar, 0, 0);
+    lv_obj_set_style_pad_hor(s_top_bar, 4, 0);
+    lv_obj_set_style_pad_ver(s_top_bar, 1, 0);
+    lv_obj_set_style_pad_column(s_top_bar, 4, 0);
+    lv_obj_set_flex_flow(s_top_bar, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(s_top_bar, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(s_top_bar, LV_OBJ_FLAG_SCROLLABLE);
 
-    s_lbl_title = lv_label_create(top);
+    s_lbl_title = lv_label_create(s_top_bar);
     lv_label_set_text(s_lbl_title, host_title.c_str());
     lv_obj_set_style_text_font(s_lbl_title, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(s_lbl_title, lv_color_hex(0x34D399), 0);
@@ -905,11 +1107,12 @@ void build_terminal_screen(const std::string &host_title)
     lv_obj_set_flex_grow(s_lbl_title, 1);
 
     auto make_top_btn = [&](const char *txt, uint32_t col, int w, lv_event_cb_t cb) {
-        lv_obj_t *b = lv_button_create(top);
+        lv_obj_t *b = lv_button_create(s_top_bar);
         lv_obj_set_size(b, w, 22);
         lv_obj_set_style_radius(b, 5, 0);
         lv_obj_set_style_bg_color(b, lv_color_hex(col), 0);
         lv_obj_set_style_pad_all(b, 0, 0);
+        lv_obj_set_style_shadow_width(b, 0, 0);
         lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
         lv_obj_t *l = lv_label_create(b);
         lv_label_set_text(l, txt);
@@ -920,7 +1123,6 @@ void build_terminal_screen(const std::string &host_title)
 
     s_btn_font = make_top_btn(s_large_font ? "8x16" : "8x8", 0x1E293B, 42, [](lv_event_t *) {
         s_large_font = !s_large_font;
-        lv_label_set_text(lv_obj_get_child(s_btn_font, 0), s_large_font ? "8x16" : "8x8");
         apply_terminal_geometry();
     });
 
@@ -942,7 +1144,88 @@ void build_terminal_screen(const std::string &host_title)
         s_ui_action = UiAction::OPEN_HOSTS;
     });
 
-    // Canvas do Terminal VT100 (alinhado dentro das margens laterais)
+    // 2. Barra superior Paisagem (borda reta px=10..38, py=76..426, texto rotacionado 270°)
+    s_land_bar = lv_obj_create(scr);
+    lv_obj_set_pos(s_land_bar, kLandBarX, kLandBarY);
+    lv_obj_set_size(s_land_bar, kLandBarW, kLandBarH);
+    lv_obj_set_style_bg_color(s_land_bar, lv_color_hex(0x0F172A), 0);
+    lv_obj_set_style_radius(s_land_bar, 8, 0);
+    lv_obj_set_style_border_width(s_land_bar, 0, 0);
+    lv_obj_set_style_pad_hor(s_land_bar, 2, 0);
+    lv_obj_set_style_pad_ver(s_land_bar, 4, 0);
+    lv_obj_set_style_pad_row(s_land_bar, 6, 0);
+    lv_obj_set_flex_flow(s_land_bar, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(s_land_bar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(s_land_bar, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_land_bar, LV_OBJ_FLAG_HIDDEN);
+
+    auto make_land_btn = [&](const char *txt, uint32_t col, int h, lv_event_cb_t cb) {
+        lv_obj_t *b = lv_button_create(s_land_bar);
+        lv_obj_set_size(b, 24, h);
+        lv_obj_set_style_radius(b, 5, 0);
+        lv_obj_set_style_bg_color(b, lv_color_hex(col), 0);
+        lv_obj_set_style_pad_all(b, 0, 0);
+        lv_obj_set_style_shadow_width(b, 0, 0);
+        lv_obj_add_flag(b, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+        lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
+
+        lv_obj_t *l = lv_label_create(b);
+        lv_label_set_text(l, txt);
+        lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(l, lv_color_white(), 0);
+        lv_obj_set_style_transform_pivot_x(l, lv_pct(50), 0);
+        lv_obj_set_style_transform_pivot_y(l, lv_pct(50), 0);
+        lv_obj_set_style_transform_rotation(l, 2700, 0);
+        lv_obj_center(l);
+        return b;
+    };
+
+    // Ordem de py crescente = da DIREITA para a ESQUERDA em paisagem
+    make_land_btn("X", 0x991B1B, 34, [](lv_event_t *) {
+        s_ui_action = UiAction::OPEN_HOSTS;
+    });
+
+    make_land_btn("CMD", 0x4F46E5, 50, [](lv_event_t *) {
+        if (s_macro_ov) {
+            if (lv_obj_has_flag(s_macro_ov, LV_OBJ_FLAG_HIDDEN))
+                lv_obj_remove_flag(s_macro_ov, LV_OBJ_FLAG_HIDDEN);
+            else
+                lv_obj_add_flag(s_macro_ov, LV_OBJ_FLAG_HIDDEN);
+        }
+    });
+
+    s_btn_land_font = make_land_btn(s_large_font ? "8x16" : "8x8", 0x1E293B, 52, [](lv_event_t *) {
+        s_large_font = !s_large_font;
+        apply_terminal_geometry();
+    });
+
+    lv_obj_t *tbox = lv_obj_create(s_land_bar);
+    lv_obj_set_width(tbox, 24);
+    lv_obj_set_flex_grow(tbox, 1);
+    lv_obj_set_style_bg_opa(tbox, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(tbox, 0, 0);
+    lv_obj_set_style_pad_all(tbox, 0, 0);
+    lv_obj_remove_flag(tbox, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(tbox, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+
+    s_lbl_land_title = lv_label_create(tbox);
+    lv_label_set_text(s_lbl_land_title, host_title.c_str());
+    lv_obj_set_width(s_lbl_land_title, 180);
+    lv_label_set_long_mode(s_lbl_land_title, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(s_lbl_land_title, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_set_style_text_font(s_lbl_land_title, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_lbl_land_title, lv_color_hex(0x34D399), 0);
+    lv_obj_set_style_transform_pivot_x(s_lbl_land_title, lv_pct(50), 0);
+    lv_obj_set_style_transform_pivot_y(s_lbl_land_title, lv_pct(50), 0);
+    lv_obj_set_style_transform_rotation(s_lbl_land_title, 2700, 0);
+    lv_obj_center(s_lbl_land_title);
+
+    // 3. Canvas de trabalho fora da viewport (usado como alvo do renderizador em paisagem)
+    s_work_canvas = lv_canvas_create(scr);
+    lv_obj_set_pos(s_work_canvas, 0, 600);
+    lv_obj_remove_flag(s_work_canvas, LV_OBJ_FLAG_CLICKABLE);
+
+    // 4. Canvas visivel do Terminal VT100 (retrato direto ou paisagem rotacionado)
     s_canvas = lv_canvas_create(scr);
     lv_obj_set_pos(s_canvas, kCanvasX, kCanvasY);
     lv_obj_add_flag(s_canvas, LV_OBJ_FLAG_CLICKABLE);
@@ -952,11 +1235,16 @@ void build_terminal_screen(const std::string &host_title)
         lv_dir_t dir = lv_indev_get_gesture_dir(indev);
         std::lock_guard<std::mutex> lk(s_term_mtx);
         if (!s_term) return;
-        if (dir == LV_DIR_BOTTOM) s_term->scrollView(6);
-        else if (dir == LV_DIR_TOP) s_term->scrollView(-6);
+        if (s_landscape) {
+            if (dir == LV_DIR_RIGHT)     s_term->scrollView(6);
+            else if (dir == LV_DIR_LEFT) s_term->scrollView(-6);
+        } else {
+            if (dir == LV_DIR_BOTTOM)    s_term->scrollView(6);
+            else if (dir == LV_DIR_TOP)  s_term->scrollView(-6);
+        }
     }, LV_EVENT_GESTURE, nullptr);
 
-    // Barra compacta de teclas especiais (24 px, 4 px livres abaixo do canvas)
+    // 5. Barra compacta de teclas especiais (modo retrato)
     s_sp_bar = lv_obj_create(scr);
     lv_obj_set_pos(s_sp_bar, 10, kSpBarY);
     lv_obj_set_size(s_sp_bar, 390, kSpBarH);
@@ -1011,7 +1299,7 @@ void build_terminal_screen(const std::string &host_title)
         lv_obj_center(l);
     }
 
-    // Teclado virtual com tema escuro AMOLED e margem inferior segura
+    // 6. Teclado virtual com tema escuro AMOLED (modo retrato)
     s_kb = lv_keyboard_create(scr);
     lv_obj_set_size(s_kb, kKbW, kKbH);
     lv_obj_align(s_kb, LV_ALIGN_TOP_MID, 0, kKbY);
@@ -1054,37 +1342,6 @@ void build_terminal_screen(const std::string &host_title)
         }
     }, LV_EVENT_VALUE_CHANGED, nullptr);
 
-    // Pop-up de Macros
-    s_macro_ov = lv_obj_create(scr);
-    lv_obj_set_size(s_macro_ov, 320, 250);
-    lv_obj_center(s_macro_ov);
-    lv_obj_set_style_bg_color(s_macro_ov, lv_color_hex(0x0F172A), 0);
-    lv_obj_set_style_border_color(s_macro_ov, lv_color_hex(0x38BDF8), 0);
-    lv_obj_set_style_border_width(s_macro_ov, 2, 0);
-    lv_obj_set_style_radius(s_macro_ov, 14, 0);
-    lv_obj_set_style_pad_all(s_macro_ov, 10, 0);
-    lv_obj_set_style_pad_row(s_macro_ov, 6, 0);
-    lv_obj_set_flex_flow(s_macro_ov, LV_FLEX_FLOW_COLUMN);
-    lv_obj_add_flag(s_macro_ov, LV_OBJ_FLAG_HIDDEN);
-
-    for (size_t i = 0; i < s_macros.size(); i++) {
-        lv_obj_t *mb = lv_button_create(s_macro_ov);
-        lv_obj_set_size(mb, lv_pct(100), 38);
-        lv_obj_set_style_bg_color(mb, lv_color_hex(0x1E293B), 0);
-        lv_obj_set_user_data(mb, reinterpret_cast<void *>(i));
-        lv_obj_add_event_cb(mb, [](lv_event_t *e) {
-            auto idx = reinterpret_cast<size_t>(
-                lv_obj_get_user_data(static_cast<lv_obj_t *>(lv_event_get_target(e))));
-            if (idx < s_macros.size()) {
-                s_ssh.sendBytes(s_macros[idx].cmd.c_str(), s_macros[idx].cmd.size());
-            }
-            if (s_macro_ov) lv_obj_add_flag(s_macro_ov, LV_OBJ_FLAG_HIDDEN);
-        }, LV_EVENT_CLICKED, nullptr);
-        lv_obj_t *ml = lv_label_create(mb);
-        lv_label_set_text(ml, s_macros[i].label.c_str());
-        lv_obj_center(ml);
-    }
-
     s_scr_term = scr;
     apply_terminal_geometry();
     switch_screen_locked(scr);
@@ -1093,7 +1350,15 @@ void build_terminal_screen(const std::string &host_title)
         s_ui_timer = lv_timer_create([](lv_timer_t *) {
             if (!s_canvas || !s_canvas_buf || !s_term) return;
             std::lock_guard<std::mutex> lk(s_term_mtx);
-            if (s_term->hasDirtyRows()) {
+            if (!s_term->hasDirtyRows()) return;
+
+            if (s_landscape && s_work_canvas && s_rot_buf) {
+                s_term->renderToCanvas(s_work_canvas, s_canvas_buf,
+                                       kLandCanvasW, kLandCanvasH,
+                                       cur_font(), 8, cur_char_h());
+                rotate_canvas_ccw90(s_canvas_buf, s_rot_buf, kLandCanvasW, kLandCanvasH);
+                lv_obj_invalidate(s_canvas);
+            } else {
                 s_term->renderToCanvas(s_canvas, s_canvas_buf,
                                        kCanvasW, cur_canvas_h(),
                                        cur_font(), 8, cur_char_h());
@@ -1106,25 +1371,37 @@ void build_terminal_screen(const std::string &host_title)
 
 void start_ssh_session(const SshHostConfig &cfg)
 {
-    s_kb_visible = true;
+    s_kb_visible  = true;
     s_ctrl_sticky = false;
+    s_landscape   = term_hal::ext_kb_is_connected();
 
     if (!s_canvas_buf) {
         s_canvas_buf = static_cast<uint16_t *>(
-            heap_caps_calloc(kCanvasW * kCanvasH_Full, sizeof(uint16_t),
+            heap_caps_calloc(kWorkBufPixels, sizeof(uint16_t),
                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     }
+    if (!s_rot_buf) {
+        s_rot_buf = static_cast<uint16_t *>(
+            heap_caps_calloc(kLandCanvasW * kLandCanvasH, sizeof(uint16_t),
+                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    }
+
+    int cols = cur_canvas_w() / 8;
+    int rows = cur_canvas_h() / cur_char_h();
+
     if (!s_term) {
-        s_term = new Vt100Terminal(kCanvasW / 8, cur_canvas_h() / cur_char_h(), 250);
+        s_term = new Vt100Terminal(cols, rows, 250);
     } else {
         std::lock_guard<std::mutex> lk(s_term_mtx);
         s_term->reset();
     }
 
-    build_terminal_screen(cfg.name);
+    // Descarta teclas antigas acumuladas antes de abrir a sessao
+    uint8_t drain[32];
+    while (term_hal::ext_kb_pop_keys(drain, sizeof(drain)) > 0) {}
 
-    int cols = kCanvasW / 8;
-    int rows = cur_canvas_h() / cur_char_h();
+    build_terminal_screen(cfg.name);
+    term_hal::ext_kb_set_status("SSH", false);
 
     s_ssh.connect(
         cfg, cols, rows,
@@ -1163,6 +1440,22 @@ void close_ssh_session_if_active(void)
             term_hal::display_unlock();
         }
     }
+    s_landscape = false;
+    term_hal::ext_kb_set_status("SSH", true);
+}
+
+void feed_ext_keys_to_editor(const uint8_t *buf, size_t n)
+{
+    if (!s_ed_focus_ta || !term_hal::display_lock(40)) return;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = buf[i];
+        if (c == 0x7F || c == 0x08) {
+            lv_textarea_delete_char(s_ed_focus_ta);
+        } else if (c >= 0x20 && c <= 0x7E) {
+            lv_textarea_add_char(s_ed_focus_ta, c);
+        }
+    }
+    term_hal::display_unlock();
 }
 
 } // namespace
@@ -1189,9 +1482,9 @@ extern "C" void app_main(void)
         term_hal::display_unlock();
     }
 
-    // Carrega hosts e ja dispara a conexao Wi-Fi enquanto a splash esta na tela
     load_hosts_and_macros();
     bool wifi_started = term_hal::wifi_start_saved();
+    term_hal::ext_kb_set_status("SSH", true);
 
     splash.waitRemaining();
     open_hosts_screen();
@@ -1199,10 +1492,12 @@ extern "C" void app_main(void)
         splash.cleanup();
         term_hal::display_unlock();
     }
+
     bool last_wifi = !term_hal::wifi_is_connected();
+    int  ui_ticks  = 0;
 
     while (true) {
-        // Executa transicoes de tela fora dos callbacks de clique do LVGL
+        // 1. Executa transicoes de tela fora dos callbacks de clique do LVGL
         if (s_ui_action != UiAction::NONE) {
             UiAction act = s_ui_action;
             s_ui_action = UiAction::NONE;
@@ -1223,32 +1518,68 @@ extern "C" void app_main(void)
             }
         }
 
-        // Atualiza barra de status do Wi-Fi quando na tela de Hosts
-        if (s_scr_hosts && s_active_scr == s_scr_hosts && s_lbl_wifi) {
-            bool cur_w = term_hal::wifi_is_connected();
-            if (cur_w != last_wifi) {
-                last_wifi = cur_w;
-                if (term_hal::display_lock(80)) {
-                    char wbuf[96];
-                    if (cur_w) {
-                        snprintf(wbuf, sizeof(wbuf), "Wi-Fi: %s (%s) | %u%%",
-                                 term_hal::wifi_get_ssid().c_str(),
-                                 term_hal::wifi_get_ip().c_str(),
-                                 (unsigned)term_hal::get_battery_percent());
-                        lv_obj_set_style_text_color(s_lbl_wifi, lv_color_hex(0x34D399), 0);
-                    } else if (!wifi_started) {
-                        snprintf(wbuf, sizeof(wbuf), "Sem Wi-Fi salvo! Conecte no Factory OS.");
-                        lv_obj_set_style_text_color(s_lbl_wifi, lv_color_hex(0xF87171), 0);
-                    } else {
-                        snprintf(wbuf, sizeof(wbuf), "Conectando a %s...", term_hal::wifi_get_ssid().c_str());
-                        lv_obj_set_style_text_color(s_lbl_wifi, lv_color_hex(0xFBBF24), 0);
-                    }
-                    lv_label_set_text(s_lbl_wifi, wbuf);
+        // 2. Despacha bytes vindos do teclado externo ESP-NOW
+        uint8_t kbuf[32];
+        size_t kn = term_hal::ext_kb_pop_keys(kbuf, sizeof(kbuf));
+        if (kn > 0) {
+            if (s_scr_term && s_active_scr == s_scr_term) {
+                s_ssh.sendBytes(reinterpret_cast<const char *>(kbuf), kn);
+            } else if (s_scr_editor && s_active_scr == s_scr_editor) {
+                feed_ext_keys_to_editor(kbuf, kn);
+            }
+        }
+
+        // 3. Alternancia automatica Retrato <-> Paisagem no Terminal SSH
+        if (s_scr_term && s_active_scr == s_scr_term) {
+            bool want_land = term_hal::ext_kb_is_connected();
+            if (want_land != s_landscape) {
+                ESP_LOGI(kTag, "Alternando orientacao SSH -> land=%d", want_land ? 1 : 0);
+                if (term_hal::display_lock(200)) {
+                    s_landscape = want_land;
+                    apply_terminal_geometry();
                     term_hal::display_unlock();
                 }
             }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(50));
+        // 4. Atualiza barra de Wi-Fi e status do teclado externo na tela de Hosts
+        if (s_scr_hosts && s_active_scr == s_scr_hosts) {
+            bool cur_w = term_hal::wifi_is_connected();
+            if (cur_w != last_wifi) {
+                last_wifi = cur_w;
+                if (term_hal::display_lock(80)) {
+                    if (s_lbl_wifi) {
+                        char wbuf[96];
+                        if (cur_w) {
+                            snprintf(wbuf, sizeof(wbuf), "Wi-Fi: %s (%s) | %u%%",
+                                     term_hal::wifi_get_ssid().c_str(),
+                                     term_hal::wifi_get_ip().c_str(),
+                                     (unsigned)term_hal::get_battery_percent());
+                            lv_obj_set_style_text_color(s_lbl_wifi, lv_color_hex(0x34D399), 0);
+                        } else if (!wifi_started) {
+                            snprintf(wbuf, sizeof(wbuf), "Sem Wi-Fi salvo! Conecte no Factory OS.");
+                            lv_obj_set_style_text_color(s_lbl_wifi, lv_color_hex(0xF87171), 0);
+                        } else {
+                            snprintf(wbuf, sizeof(wbuf), "Conectando a %s...", term_hal::wifi_get_ssid().c_str());
+                            lv_obj_set_style_text_color(s_lbl_wifi, lv_color_hex(0xFBBF24), 0);
+                        }
+                        lv_label_set_text(s_lbl_wifi, wbuf);
+                    }
+                    term_hal::display_unlock();
+                }
+            }
+
+            if ((++ui_ticks % 25) == 0) {
+                if (term_hal::display_lock(50)) {
+                    update_hosts_ctrl_labels();
+                    term_hal::display_unlock();
+                }
+                term_hal::ext_kb_set_status("SSH", true);
+            }
+        } else if ((++ui_ticks % 50) == 0) {
+            term_hal::ext_kb_set_status("SSH", !(s_scr_term && s_active_scr == s_scr_term));
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(20));
     }
 }

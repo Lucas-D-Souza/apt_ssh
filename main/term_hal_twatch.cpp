@@ -16,6 +16,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 
+#include "apt_ctrl.hpp"
 #include "bsp_twatch_ultra.hpp"
 
 namespace {
@@ -45,6 +46,9 @@ void wifi_event_handler(void *, esp_event_base_t base, int32_t id, void *data)
         snprintf(ip_buf, sizeof(ip_buf), IPSTR, IP2STR(&ev->ip_info.ip));
         s_wifi_ip = ip_buf;
         s_wifi_connected = true;
+        if (apt_ctrl::is_running()) {
+            esp_wifi_set_ps(WIFI_PS_NONE);
+        }
         ESP_LOGI(kTag, "Wi-Fi conectado! IP: %s", ip_buf);
     }
 }
@@ -118,6 +122,7 @@ void arm_factory_fallback_boot(void)
 
 void reboot_to_factory(void)
 {
+    apt_ctrl::deinit();
     arm_factory_fallback_boot();
     vTaskDelay(pdMS_TO_TICKS(150));
     esp_restart();
@@ -182,6 +187,13 @@ bool wifi_start_saved(void)
     s_wifi_ssid = ssid;
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wcfg));
     ESP_ERROR_CHECK(esp_wifi_start());
+
+    // Se o teclado/controle externo estiver habilitado na NVS, sobe ESP-NOW compartilhando o STA
+    if (apt_ctrl::get_saved_enabled()) {
+        esp_wifi_set_ps(WIFI_PS_NONE);
+        apt_ctrl::init(false);
+    }
+
     ESP_LOGI(kTag, "Conectando ao Wi-Fi salvo: %s", ssid.c_str());
     return true;
 }
@@ -189,5 +201,55 @@ bool wifi_start_saved(void)
 bool        wifi_is_connected(void) { return s_wifi_connected; }
 std::string wifi_get_ip(void)       { return s_wifi_ip; }
 std::string wifi_get_ssid(void)     { return s_wifi_ssid; }
+
+bool ext_kb_is_enabled(void)
+{
+    return apt_ctrl::is_running();
+}
+
+bool ext_kb_set_enabled(bool enable)
+{
+    apt_ctrl::set_saved_enabled(enable);
+    if (enable) {
+        if (s_wifi_inited) {
+            esp_wifi_set_ps(WIFI_PS_NONE);
+            return apt_ctrl::init(false);
+        }
+        return apt_ctrl::init(true);
+    }
+    apt_ctrl::deinit();
+    if (s_wifi_inited) {
+        esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    }
+    return true;
+}
+
+void ext_kb_start_pairing(uint32_t timeout_ms)
+{
+    if (!apt_ctrl::is_running()) {
+        ext_kb_set_enabled(true);
+    }
+    apt_ctrl::start_pairing(timeout_ms);
+}
+
+bool ext_kb_is_pairing(void)
+{
+    return apt_ctrl::is_pairing();
+}
+
+bool ext_kb_is_connected(void)
+{
+    return apt_ctrl::is_connected();
+}
+
+size_t ext_kb_pop_keys(uint8_t *out, size_t max_len)
+{
+    return apt_ctrl::pop_keys(out, max_len);
+}
+
+void ext_kb_set_status(const char *app_tag, bool in_menu)
+{
+    apt_ctrl::set_telemetry(APT_WATCH_MODE_SSH, app_tag, get_battery_percent(), in_menu);
+}
 
 } // namespace term_hal
