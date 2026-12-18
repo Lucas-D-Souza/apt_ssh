@@ -4,6 +4,7 @@ idf_component_register(
         "term_hal_twatch.cpp"
         "vt100_term.cpp"
         "ssh_client.cpp"
+        "font_term_10x16.c"
     INCLUDE_DIRS
         "."
 )

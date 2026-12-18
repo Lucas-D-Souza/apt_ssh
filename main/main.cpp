@@ -19,6 +19,10 @@
 #include "term_hal.hpp"
 #include "vt100_term.hpp"
 
+extern "C" {
+LV_FONT_DECLARE(font_term_10x16);
+}
+
 namespace {
 
 constexpr const char *kTag       = "AptSSH";
@@ -83,7 +87,7 @@ uint16_t      *s_canvas_buf = nullptr; // Buffer de trabalho / retrato (PSRAM)
 uint16_t      *s_rot_buf    = nullptr; // Buffer rotacionado 336x432 para paisagem (PSRAM)
 std::mutex     s_term_mtx;
 
-bool          s_large_font  = false; // false = UNSCII 8x8 (celula 8x10), true = UNSCII 8x16
+int           s_font_idx    = 0; // 0 = 8x8, 1 = 10x16 (NotoMono), 2 = 16x16
 bool          s_kb_visible  = true;
 bool          s_ctrl_sticky = false;
 bool          s_landscape   = false;
@@ -130,6 +134,7 @@ lv_obj_t   *s_btn_land_font  = nullptr;
 lv_obj_t   *s_lbl_title      = nullptr;
 lv_obj_t   *s_lbl_land_title = nullptr;
 lv_obj_t   *s_macro_ov       = nullptr;
+lv_obj_t   *s_help_ov        = nullptr;
 lv_timer_t *s_ui_timer       = nullptr;
 
 void ensure_dir(const char *path)
@@ -383,6 +388,7 @@ void switch_screen_locked(lv_obj_t *next_scr)
             s_lbl_title = nullptr;
             s_lbl_land_title = nullptr;
             s_macro_ov = nullptr;
+            s_help_ov = nullptr;
         }
         lv_obj_delete(old);
     }
@@ -404,17 +410,43 @@ void update_hosts_ctrl_labels(void)
     }
 }
 
+const char *cur_font_label(void)
+{
+    static constexpr const char *kLabels[3] = {"8x8", "10x16", "16x16"};
+    return kLabels[s_font_idx % 3];
+}
+
+int cur_char_w(void)
+{
+    static constexpr int kW[3] = {8, 10, 16};
+    return kW[s_font_idx % 3];
+}
+
+int cur_char_h(void)
+{
+    static constexpr int kH[3] = {10, 16, 16};
+    return kH[s_font_idx % 3];
+}
+
+const lv_font_t *cur_font(void)
+{
+    switch (s_font_idx % 3) {
+        case 1:  return &font_term_10x16;
+        case 2:  return &lv_font_unscii_16;
+        default: return &lv_font_unscii_8;
+    }
+}
+
 void update_font_button_labels(void)
 {
-    const char *txt = s_large_font ? "8x16" : "8x8";
+    const char *txt = cur_font_label();
     if (s_btn_font)      lv_label_set_text(lv_obj_get_child(s_btn_font, 0), txt);
     if (s_btn_land_font) lv_label_set_text(lv_obj_get_child(s_btn_land_font, 0), txt);
 }
 
-int cur_char_h(void)  { return s_large_font ? 16 : 10; }
 int cur_canvas_w(void) { return s_landscape ? kLandCanvasW : kCanvasW; }
 int cur_canvas_h(void) { return s_landscape ? kLandCanvasH : (s_kb_visible ? kCanvasH_WithKb : kCanvasH_Full); }
-const lv_font_t *cur_font(void) { return s_large_font ? &lv_font_unscii_16 : &lv_font_unscii_8; }
+
 
 void rebuild_macro_overlay(void)
 {
@@ -481,12 +513,72 @@ void rebuild_macro_overlay(void)
     }
 }
 
+void rebuild_help_overlay(void)
+{
+    if (!s_scr_term) return;
+
+    if (s_help_ov) {
+        lv_obj_delete(s_help_ov);
+        s_help_ov = nullptr;
+    }
+
+    // Pop-up de atalhos do teclado fisico existe apenas no modo paisagem
+    if (!s_landscape) return;
+
+    s_help_ov = lv_obj_create(s_scr_term);
+    lv_obj_set_size(s_help_ov, 312, 396); // 396x312 em paisagem (margem segura nas curvas)
+    lv_obj_align(s_help_ov, LV_ALIGN_CENTER, 16, 0);
+    lv_obj_set_style_bg_color(s_help_ov, lv_color_hex(0x0F172A), 0);
+    lv_obj_set_style_border_color(s_help_ov, lv_color_hex(0x38BDF8), 0);
+    lv_obj_set_style_border_width(s_help_ov, 2, 0);
+    lv_obj_set_style_radius(s_help_ov, 14, 0);
+    lv_obj_set_style_pad_all(s_help_ov, 0, 0);
+    lv_obj_remove_flag(s_help_ov, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_help_ov, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+    lv_obj_add_flag(s_help_ov, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_help_ov, LV_OBJ_FLAG_HIDDEN);
+
+    // Tocar em qualquer lugar do cartao fecha a cola de atalhos
+    lv_obj_add_event_cb(s_help_ov, [](lv_event_t *) {
+        if (s_help_ov) lv_obj_add_flag(s_help_ov, LV_OBJ_FLAG_HIDDEN);
+    }, LV_EVENT_CLICKED, nullptr);
+
+    lv_obj_t *lbl = lv_label_create(s_help_ov);
+    lv_obj_set_width(lbl, 376);
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0xE2E8F0), 0);
+    lv_obj_set_style_text_line_space(lbl, 3, 0);
+    lv_obj_remove_flag(lbl, LV_OBJ_FLAG_CLICKABLE);
+    lv_label_set_text(lbl,
+        "ATALHOS T-KEYBOARD  (toque p/ fechar)\n"
+        "-------------------------------------\n"
+        "MIC (Ctrl):  MIC + A..Z  |  SYM+MIC = 0\n"
+        "ALT + WASD:  Setas  (segure p/ repetir)\n"
+        "ALT + Q / E: ESC  |  TAB (ou ALT+Spc)\n"
+        "ALT + H / N: HOME / END\n"
+        "ALT + U / O: PgUp / PgDn  |  Bksp: DEL\n"
+        "ALT + L/I/K:  |   ~   \\   |  ALT+G: =\n"
+        "ALT + Z/X:   <  >   |  ALT + C/V: [  ]\n"
+        "ALT + T/Y:   {  }   |  ALT + R/F: `  &\n"
+        "ALT + J/$:   %  ^\n"
+        "ALT + M/P/B: Modo  |  Parear  |  Luz\n"
+        "Dica: toque curto em MIC/ALT/SYM/SHF\n"
+        "arma o modificador p/ a prox. tecla."
+    );
+    lv_obj_set_style_transform_pivot_x(lbl, lv_pct(50), 0);
+    lv_obj_set_style_transform_pivot_y(lbl, lv_pct(50), 0);
+    lv_obj_set_style_transform_rotation(lbl, 2700, 0);
+    lv_obj_center(lbl);
+}
+
 void apply_terminal_geometry(void)
 {
-    int ch   = cur_char_h();
-    int cw   = cur_canvas_w();
-    int ch_p = cur_canvas_h();
-    int cols = cw / 8;   // 46 retrato | 54 paisagem
+    int char_w = cur_char_w();
+    int ch     = cur_char_h();
+    int cw     = cur_canvas_w();
+    int ch_p   = cur_canvas_h();
+    int cols   = cw / char_w; // Retrato: 46 ou 23 | Paisagem: 54 ou 27
     int rows = ch_p / ch;
 
     {
@@ -536,6 +628,7 @@ void apply_terminal_geometry(void)
     }
 
     rebuild_macro_overlay();
+    rebuild_help_overlay();
     update_font_button_labels();
     if (s_scr_term) lv_obj_invalidate(s_scr_term);
     s_ssh.requestPtyResize(cols, rows);
@@ -1121,8 +1214,8 @@ void build_terminal_screen(const std::string &host_title)
         return b;
     };
 
-    s_btn_font = make_top_btn(s_large_font ? "8x16" : "8x8", 0x1E293B, 42, [](lv_event_t *) {
-        s_large_font = !s_large_font;
+    s_btn_font = make_top_btn(cur_font_label(), 0x1E293B, 46, [](lv_event_t *) {
+        s_font_idx = (s_font_idx + 1) % 3;
         apply_terminal_geometry();
     });
 
@@ -1185,17 +1278,28 @@ void build_terminal_screen(const std::string &host_title)
         s_ui_action = UiAction::OPEN_HOSTS;
     });
 
+    make_land_btn("?", 0x0284C7, 34, [](lv_event_t *) {
+        if (s_macro_ov) lv_obj_add_flag(s_macro_ov, LV_OBJ_FLAG_HIDDEN);
+        if (s_help_ov) {
+            if (lv_obj_has_flag(s_help_ov, LV_OBJ_FLAG_HIDDEN))
+                lv_obj_remove_flag(s_help_ov, LV_OBJ_FLAG_HIDDEN);
+            else
+                lv_obj_add_flag(s_help_ov, LV_OBJ_FLAG_HIDDEN);
+        }
+    });
+
     make_land_btn("CMD", 0x4F46E5, 50, [](lv_event_t *) {
         if (s_macro_ov) {
             if (lv_obj_has_flag(s_macro_ov, LV_OBJ_FLAG_HIDDEN))
                 lv_obj_remove_flag(s_macro_ov, LV_OBJ_FLAG_HIDDEN);
+            if (s_help_ov) lv_obj_add_flag(s_help_ov, LV_OBJ_FLAG_HIDDEN);
             else
                 lv_obj_add_flag(s_macro_ov, LV_OBJ_FLAG_HIDDEN);
         }
     });
 
-    s_btn_land_font = make_land_btn(s_large_font ? "8x16" : "8x8", 0x1E293B, 52, [](lv_event_t *) {
-        s_large_font = !s_large_font;
+    s_btn_land_font = make_land_btn(cur_font_label(), 0x1E293B, 54, [](lv_event_t *) {
+        s_font_idx = (s_font_idx + 1) % 3;
         apply_terminal_geometry();
     });
 
@@ -1210,7 +1314,7 @@ void build_terminal_screen(const std::string &host_title)
 
     s_lbl_land_title = lv_label_create(tbox);
     lv_label_set_text(s_lbl_land_title, host_title.c_str());
-    lv_obj_set_width(s_lbl_land_title, 180);
+    lv_obj_set_width(s_lbl_land_title, 140);
     lv_label_set_long_mode(s_lbl_land_title, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(s_lbl_land_title, LV_TEXT_ALIGN_LEFT, 0);
     lv_obj_set_style_text_font(s_lbl_land_title, &lv_font_montserrat_14, 0);
@@ -1354,14 +1458,14 @@ void build_terminal_screen(const std::string &host_title)
 
             if (s_landscape && s_work_canvas && s_rot_buf) {
                 s_term->renderToCanvas(s_work_canvas, s_canvas_buf,
-                                       kLandCanvasW, kLandCanvasH,
-                                       cur_font(), 8, cur_char_h());
+                                    kLandCanvasW, kLandCanvasH,
+                                    cur_font(), cur_char_w(), cur_char_h());
                 rotate_canvas_ccw90(s_canvas_buf, s_rot_buf, kLandCanvasW, kLandCanvasH);
                 lv_obj_invalidate(s_canvas);
             } else {
                 s_term->renderToCanvas(s_canvas, s_canvas_buf,
-                                       kCanvasW, cur_canvas_h(),
-                                       cur_font(), 8, cur_char_h());
+                                    kCanvasW, cur_canvas_h(),
+                                    cur_font(), cur_char_w(), cur_char_h());
             }
         }, 30, nullptr);
     }
@@ -1386,7 +1490,7 @@ void start_ssh_session(const SshHostConfig &cfg)
                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     }
 
-    int cols = cur_canvas_w() / 8;
+    int cols = cur_canvas_w() / cur_char_w();
     int rows = cur_canvas_h() / cur_char_h();
 
     if (!s_term) {
